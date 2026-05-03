@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { SignedIn, SignedOut, UserButton } from "@clerk/nextjs";
+import { SignedIn, SignedOut, UserButton, SignInButton } from "@clerk/nextjs";
 import { Button } from "@/components/ui/button";
 import { Trophy, LayoutDashboard, User, Zap } from "lucide-react";
 
@@ -66,12 +66,13 @@ export function Navbar() {
                     }}
                   />
                 </SignedIn>
+
                 <SignedOut>
-                  <Link href="/sign-in">
+                  <SignInButton mode="modal">
                     <Button size="sm" className="bg-gradient-to-r from-purple-600 to-cyan-600 hover:from-purple-500 hover:to-cyan-500 text-white border-0 shadow-lg shadow-purple-500/20">
                       Sign In
                     </Button>
-                  </Link>
+                  </SignInButton>
                 </SignedOut>
               </>
             ) : (
