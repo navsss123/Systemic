@@ -139,10 +139,10 @@ Be thorough, specific, and honest. Don't flatter - identify real strengths AND r
     deepDive: true,
     archetype: analysis.archetype,
     grindPath: analysis.grindPath,
-    strengths: analysis.strengths,
-    gaps: analysis.gaps,
+    strengths: analysis.strengths ?? [],
+    gaps: analysis.gaps ?? [],
     recommendedFocus: analysis.recommendedFocus,
-    notableProjects: analysis.notableProjects,
+    notableProjects: analysis.notableProjects ?? [],
     repos: deepDive.repos.map(r => ({ name: r.name, language: r.language, commits: r.commitCount, stars: r.stars })),
     languageBreakdown: deepDive.languageBreakdown,
     dominantPath: deepDive.dominantPath,
@@ -215,7 +215,14 @@ function parseAnalysis(text: string) {
     }
   }
 
-  return result;
+  return {
+    archetype: result.archetype ?? '',
+    grindPath: result.grindPath ?? '',
+    strengths: Array.isArray(result.strengths) ? result.strengths : [],
+    gaps: Array.isArray(result.gaps) ? result.gaps : [],
+    recommendedFocus: result.recommendedFocus ?? '',
+    notableProjects: Array.isArray(result.notableProjects) ? result.notableProjects : [],
+  };
 }
 
 export async function POST(req: Request) {
@@ -284,11 +291,11 @@ DOMINANT PATH: ${s1.dominantPath}
 TOP LANGUAGES: ${topLangs1}
 REPOSITORIES: ${s1.repos.length}
 TOP REPOS:
-${s1.repos.slice(0, 5).map(r => `- ${r.name} (${r.language || 'unknown'}, ${r.commits} commits, ${r.stars} stars)`).join('\n')}
+${(s1.repos?.slice(0, 5) ?? []).map(r => `- ${r.name} (${r.language || 'unknown'}, ${r.commits} commits, ${r.stars} stars)`).join('\n')}
 STRENGTHS:
-${s1.strengths.slice(0, 4).map(s => `- ${s}`).join('\n')}
+${(s1.strengths?.slice(0, 4) ?? []).map(s => `- ${s}`).join('\n')}
 GAPS:
-${s1.gaps.slice(0, 3).map(g => `- ${g}`).join('\n')}
+${(s1.gaps?.slice(0, 3) ?? []).map(g => `- ${g}`).join('\n')}
 SKILL SIGNALS:
 ${skillSignals1}
 
@@ -299,11 +306,11 @@ DOMINANT PATH: ${s2.dominantPath}
 TOP LANGUAGES: ${topLangs2}
 REPOSITORIES: ${s2.repos.length}
 TOP REPOS:
-${s2.repos.slice(0, 5).map(r => `- ${r.name} (${r.language || 'unknown'}, ${r.commits} commits, ${r.stars} stars)`).join('\n')}
+${(s2.repos?.slice(0, 5) ?? []).map(r => `- ${r.name} (${r.language || 'unknown'}, ${r.commits} commits, ${r.stars} stars)`).join('\n')}
 STRENGTHS:
-${s2.strengths.slice(0, 4).map(s => `- ${s}`).join('\n')}
+${(s2.strengths?.slice(0, 4) ?? []).map(s => `- ${s}`).join('\n')}
 GAPS:
-${s2.gaps.slice(0, 3).map(g => `- ${g}`).join('\n')}
+${(s2.gaps?.slice(0, 3) ?? []).map(g => `- ${g}`).join('\n')}
 SKILL SIGNALS:
 ${skillSignals2}
 

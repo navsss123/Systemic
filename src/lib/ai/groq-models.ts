@@ -424,6 +424,76 @@ function extractJSON(text: string): any {
   return recursivelyCleanObject(parsed);
 }
 
+function repairJSON(text: string): string {
+  text = text.trim();
+
+  // Remove markdown code blocks
+  text = text.replace(/```(?:json)?\s*([\s\S]*?)\s*```/g, '$1');
+
+  // Remove wrapper tags
+  text = stripLLMWrappers(text);
+
+  // Extract just the first JSON object or array
+  const objectMatch = text.match(/\{[\s\S]*\}/);
+  const arrayMatch = text.match(/\[[\s\S]*\]/);
+  if (objectMatch) {
+    text = objectMatch[0];
+  } else if (arrayMatch) {
+    text = arrayMatch[0];
+  }
+
+  // Remove trailing commas before } or ]
+  text = text.replace(/,\s*([}\]])/g, '$1');
+
+  // Remove single-line comments
+  text = text.replace(/\/\/.*$/gm, '');
+
+  // Remove multi-line comments
+  text = text.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Fix single quotes to double quotes (basic: only outside of existing double quotes)
+  // This is a best-effort heuristic
+  let inString = false;
+  let escaped = false;
+  let result = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (escaped) {
+      result += char;
+      escaped = false;
+      continue;
+    }
+    if (char === '\\') {
+      result += char;
+      escaped = true;
+      continue;
+    }
+    if (char === '"' && !inString) {
+      inString = true;
+      result += char;
+      continue;
+    }
+    if (char === '"' && inString) {
+      inString = false;
+      result += char;
+      continue;
+    }
+    if (char === "'" && !inString) {
+      result += '"';
+      continue;
+    }
+    result += char;
+  }
+
+  // Fix unquoted keys: match word: or word followed by colon, wrap in quotes
+  result = result.replace(/([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g, '$1"$2":');
+
+  // Remove BOM and other invisible chars
+  result = result.replace(/^\uFEFF/, '');
+
+  return result.trim();
+}
+
 async function incrementKeyUsage(keyId: string) {
   try {
     await prisma.donatedKey.update({
@@ -557,6 +627,139 @@ export async function groqGenerateObject<T extends z.ZodType>(
     }
     throw error;
   }
+}
+
+export async function groqGenerateStructured<T extends z.ZodType>(
+  schema: T,
+  prompt: string,
+  fallback?: z.infer<T>
+): Promise<{ result: z.infer<T>; usedFallback: boolean }> {
+  const pool = await getPool();
+  const jsonPrompt = `${prompt}\n\nIMPORTANT: Return ONLY a single valid JSON object. Do not wrap in markdown code blocks. Do not add any explanatory text before or after the JSON. Do not use trailing commas.`;
+
+  const attempts: { keyEntry: KeyEntry; model: string }[] = [];
+  for (const model of MODEL_PRIORITY) {
+    for (const keyEntry of pool) {
+      attempts.push({ keyEntry, model });
+    }
+  }
+
+  let lastError: any = null;
+  let triedCount = 0;
+
+  for (const { keyEntry, model } of attempts) {
+    if (!tracker.isAvailable(keyEntry.keyIndex, model)) continue;
+    triedCount++;
+
+    try {
+      tracker.recordRequest(keyEntry.keyIndex, model, prompt.length / 2);
+
+      const { text } = await generateText({
+        model: keyEntry.client(model),
+        prompt: jsonPrompt,
+        maxOutputTokens: 4000,
+      });
+
+      if (keyEntry.source === 'donated' && keyEntry.id) {
+        incrementKeyUsage(keyEntry.id);
+      }
+
+      // Try parsing raw first
+      let raw: any;
+      let parseError: any;
+      try {
+        raw = extractJSON(text);
+      } catch (e) {
+        parseError = e;
+      }
+
+      // If raw parse failed, try repair
+      if (!raw) {
+        try {
+          const repaired = repairJSON(text);
+          raw = JSON.parse(repaired);
+          raw = recursivelyCleanObject(raw);
+        } catch (e) {
+          // Both raw and repair failed — log and continue to next key
+          console.warn(
+            `[Groq] JSON parse failed on ${keyEntry.source} key #${keyEntry.keyIndex + 1} + ${model}: ${parseError?.message?.slice(0, 80)} | repair: ${(e as any)?.message?.slice(0, 80)}`
+          );
+          continue;
+        }
+      }
+
+      // Validate with Zod
+      const parsed = schema.parse(raw);
+
+      console.log(
+        `[Groq] Structured output success on ${keyEntry.source} key #${keyEntry.keyIndex + 1} + ${model} after ${triedCount} attempt(s)`
+      );
+
+      return { result: parsed as z.infer<T>, usedFallback: false };
+    } catch (error: any) {
+      lastError = error;
+
+      if (isRateLimitError(error)) {
+        const retryAfter = getRetryAfter(error);
+        tracker.recordHeaders(keyEntry.keyIndex, model, {
+          status: 429,
+          retryAfter,
+        });
+        console.warn(
+          `[Groq] Rate limited on ${keyEntry.source} key #${keyEntry.keyIndex + 1} + ${model}. Blocked ${retryAfter}s.`
+        );
+        continue;
+      }
+
+      console.warn(
+        `[Groq] Structured gen error on ${keyEntry.source} key #${keyEntry.keyIndex + 1} + ${model}: ${error?.message?.slice(0, 120)}`
+      );
+      continue;
+    }
+  }
+
+  // All combos exhausted. Find earliest unblock time and wait (capped at 120s)
+  let earliestUnblock = Infinity;
+  for (const { keyEntry, model } of attempts) {
+    const t = tracker.getNextAvailableTime(keyEntry.keyIndex, model);
+    if (t < earliestUnblock) earliestUnblock = t;
+  }
+
+  const waitMs = Math.max(0, earliestUnblock - Date.now());
+  const waitSec = Math.min(Math.ceil(waitMs / 1000), 120);
+
+  if (waitSec > 0) {
+    console.warn(`[Groq] All ${triedCount} structured gen attempts exhausted. Waiting ${waitSec}s...`);
+    await sleep(waitSec * 1000);
+  }
+
+  // Final attempt on whatever is now available
+  for (const { keyEntry, model } of attempts) {
+    if (!tracker.isAvailable(keyEntry.keyIndex, model)) continue;
+    try {
+      const { text } = await generateText({
+        model: keyEntry.client(model),
+        prompt: jsonPrompt,
+        maxOutputTokens: 4000,
+      });
+      const raw = extractJSON(text);
+      const parsed = schema.parse(raw);
+      return { result: parsed as z.infer<T>, usedFallback: false };
+    } catch (e: any) {
+      lastError = e;
+      break;
+    }
+  }
+
+  // Everything failed — use fallback if provided
+  if (fallback !== undefined) {
+    console.error(
+      `[Groq] All structured gen attempts failed. Using fallback. Last error: ${lastError?.message?.slice(0, 200)}`
+    );
+    return { result: fallback, usedFallback: true };
+  }
+
+  throw lastError || new Error('[Groq] All keys and models exhausted for structured generation.');
 }
 
 // Debug export for observability
